@@ -96,7 +96,26 @@ HAL_StatusTypeDef eeprom_write_u32(uint16_t addr, uint32_t data)
 static volatile uint8_t g_temp_ctrl_enabled = 0; // 温控使能标志，默认关闭
 static float g_setpoint = 180.0f;           // 设定温度
 static volatile float g_current_temp = 0.0f; // 最近一次有效实时温度
-static volatile uint8_t g_temp_valid = 0;    // 0=当前温度无效/尚未采样, 1=当前有效
+static volatile uint8_t g_temp_valid = 0;    // 0=滤波后无效/尚未采样, 1=当前有效
+
+/* 温度采样/滤波：
+ * - 传感器每 500ms 真正读一次；
+ * - PID 仍每 200ms 更新一次；
+ * - 5 点滑动窗口：>=3 次无效确认无效，<=1 次无效确认有效，2/5 保持。 */
+#define TEMP_SAMPLE_INTERVAL_MS   500U
+#define TEMP_PID_INTERVAL_MS      200U
+#define TEMP_FILTER_WINDOW        5U
+#define TEMP_FILTER_BAD_CONFIRM   3U
+#define TEMP_FILTER_GOOD_CONFIRM  1U
+
+static uint32_t g_temp_last_sample_tick = 0;
+static uint8_t  g_temp_sample_started = 0;
+static uint32_t g_temp_last_pid_tick = 0;
+static uint8_t  g_temp_pid_started = 0;
+static uint8_t  g_temp_valid_hist = 0x1FU;   // 最近5次采样，1=有效
+static uint8_t  g_temp_filter_valid = 1U;    // 滤波后状态，初始认为有效
+static uint8_t  g_temp_has_valid = 0;        // 是否至少采到过一次有效值
+static uint8_t  g_temp_raw_valid = 0;        // 最近一次原始采样是否有效
 
 /* PID 参数 */
 static float Kp = 4.0f;
@@ -166,6 +185,43 @@ uint8_t PID_IsCurrentTemperatureValid(void)
     return g_temp_valid;
 }
 
+/* 统计 5 位窗口里的无效点数量 */
+static uint8_t temp_filter_bad_count(uint8_t hist)
+{
+    uint8_t bad = 0;
+
+    for (uint8_t i = 0; i < TEMP_FILTER_WINDOW; i++) {
+        if ((hist & (1U << i)) == 0U) {
+            bad++;
+        }
+    }
+    return bad;
+}
+
+/* 5 点滑动窗口：3/5 无效确认无效，<=1/5 无效确认有效，2/5 保持 */
+static void temp_filter_update(uint8_t raw_valid)
+{
+    uint8_t bad;
+    uint8_t was_valid;
+
+    g_temp_valid_hist = (uint8_t)(((g_temp_valid_hist << 1) |
+                                   (raw_valid ? 1U : 0U)) & 0x1FU);
+    bad = temp_filter_bad_count(g_temp_valid_hist);
+    was_valid = g_temp_filter_valid;
+
+    if (bad >= TEMP_FILTER_BAD_CONFIRM) {
+        g_temp_filter_valid = 0U;
+    } else if (bad <= TEMP_FILTER_GOOD_CONFIRM) {
+        g_temp_filter_valid = 1U;
+    }
+
+    if (was_valid != g_temp_filter_valid) {
+        printf("[TEMP] Sensor %s (bad=%u/%u)\r\n",
+               g_temp_filter_valid ? "recovered" : "invalid confirmed",
+               bad, (unsigned)TEMP_FILTER_WINDOW);
+    }
+}
+
 /* ================================================
    温控开关接口
    ================================================ */
@@ -175,7 +231,11 @@ uint8_t PID_IsCurrentTemperatureValid(void)
  */
 void temp_ctrl_start(void)
 {
-    g_temp_ctrl_enabled = 1;
+    if (!g_temp_ctrl_enabled) {
+        /* 采样/滤波独立运行；开启温控时只重置 PID 调度，不重置传感器窗口 */
+        g_temp_pid_started = 0;
+        g_temp_ctrl_enabled = 1;
+    }
     printf("[TEMP] Temperature control started, setpoint=%.0fC\r\n", g_setpoint);
 }
 
@@ -185,6 +245,7 @@ void temp_ctrl_start(void)
 void temp_ctrl_stop(void)
 {
     g_temp_ctrl_enabled = 0;
+    g_temp_pid_started = 0;
     heart_off();
     heating_flag = 0;
     printf("[TEMP] Temperature control stopped\r\n");
@@ -229,35 +290,42 @@ void temp_ctrl_task(void *argument)
     for (;;)
     {
         uint32_t current_time = osKernelGetTickCount();
-
-        /* 读取两路传感器 */
-        float t1 = ads124s08_read_sensor_temp(&hspi1, 0);  /* 传感器1: AIN0~3 */
-        // float t2 = ads124s08_read_sensor_temp(&hspi1, 1);  /* 传感器2: AIN4~7 */
-        /* T2 is reserved and does not participate in temperature fault reporting. */
-        uint8_t temp_valid = (isnan(t1) == 0);
+        uint8_t pid_due = 0U;
 
         /*
-         * 温度采集与加热控制相互独立：
-         * 无论温控开关是否开启，只要传感器1数据有效，就持续刷新0x0020实时温度。
-         * 无效时保留 g_current_temp 的旧值供内部使用，但 g_temp_valid=0，
-         * Modbus 0x0020 会改为上报 0xFFFF（见 modbus_slave_reg.c）。
+         * 传感器真正读取周期 500ms；PID 仍按 200ms 更新。
+         * 两次采样之间使用最近一次采样结果，不重复读传感器。
          */
-        if (temp_valid) {
-            /* 先更新温度，再置有效标志，避免上位机读到“有效但尚未刷新”的旧值 */
-            g_current_temp = t1;
-            g_temp_valid = 1;
-            modbus_reg_set_temp_fault(0);
-        } else {
-            g_temp_valid = 0;
-            modbus_reg_set_temp_fault(1);
+        if (!g_temp_sample_started ||
+            (current_time - g_temp_last_sample_tick) >= TEMP_SAMPLE_INTERVAL_MS) {
+            uint8_t raw_valid;
+            float t1;
+
+            g_temp_last_sample_tick = current_time;
+            g_temp_sample_started = 1U;
+
+            t1 = ads124s08_read_sensor_temp(&hspi1, 0);  /* 传感器1: AIN0~3 */
+            raw_valid = (isnan(t1) == 0);
+            g_temp_raw_valid = raw_valid;
+
+            /* 5 点滑动窗口滤波，过滤单点/两点读取失败 */
+            temp_filter_update(raw_valid);
+
+            if (raw_valid) {
+                g_current_temp = t1;
+                g_temp_has_valid = 1U;
+            }
+
+            /* 0x0020 只跟滤波后的状态走：确认无效才上报 0xFFFF */
+            g_temp_valid = (uint8_t)(g_temp_filter_valid && g_temp_has_valid);
+            modbus_reg_set_temp_fault(!g_temp_filter_valid);
         }
 
         /* 无论温控是否开启，都定期输出实时采样值 */
         if (current_time - last_print_tick >= 10000) {
             last_print_tick = current_time;
             printf("T1=%.1fC   Set=%.0fC  Ctrl=%s\r\n",
-                   isnan(t1) ? -999.0f : t1,
-                //    isnan(t2) ? -999.0f : t2,
+                   g_temp_valid ? g_current_temp : -999.0f,
                    g_setpoint,
                    g_temp_ctrl_enabled ? "ON" : "OFF");
         }
@@ -266,18 +334,28 @@ void temp_ctrl_task(void *argument)
         if (!g_temp_ctrl_enabled) {
             heart_off();
             heating_flag = 0;
-            osDelay(200);
+            osDelay(100);
             continue;
         }
 
-        /* PID 控制 (传感器1) */
-        if (isnan(t1))
-        {
+        /* 最近一次原始采样无效，或滤波还没确认有效：关加热，不能用旧值继续 PID */
+        if (!g_temp_raw_valid || !g_temp_filter_valid || !g_temp_has_valid) {
             heart_off();
             heating_flag = 0;
             osDelay(100);
             continue;
         }
+
+        /* PID 仍按 200ms 更新；传感器每 500ms 才更新一次 */
+        pid_due = (!g_temp_pid_started ||
+                   (current_time - g_temp_last_pid_tick) >= TEMP_PID_INTERVAL_MS);
+        if (!pid_due) {
+            osDelay(100);
+            continue;
+        }
+
+        g_temp_last_pid_tick = current_time;
+        g_temp_pid_started = 1U;
 
         error = g_setpoint - g_current_temp;
 
