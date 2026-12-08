@@ -117,6 +117,24 @@ static uint8_t  g_temp_filter_valid = 1U;    // 滤波后状态，初始认为�
 static uint8_t  g_temp_has_valid = 0;        // 是否至少采到过一次有效值
 static uint8_t  g_temp_raw_valid = 0;        // 最近一次原始采样是否有效
 
+/* 达标判定与达标后监测：
+ * - 达标：温度 >= 设定值 - 2.0°C，且连续稳定 30s；
+ * - 达标后：连续 5 分钟低于设定值 5°C → 温度异常报警；
+ * - 报警锁存：温度恢复、停止温控、改设定值都不清除，
+ *   只有下一次 temp_ctrl_start()（0x0021 写 1 / 0x0011 初始化）才解除；
+ * - 报警只上报，不关加热（此时 PID 已在加大输出，关加热只会让温度更低）。 */
+#define TEMP_REACH_TOLERANCE_C   2.0f
+#define TEMP_REACH_STABLE_MS     30000UL
+#define TEMP_DROP_DELTA_C        5.0f
+#define TEMP_DROP_TIMEOUT_MS     (5UL * 60UL * 1000UL)
+
+static uint32_t g_temp_in_band_tick = 0;        // 进入达标带的时刻
+static uint8_t  g_temp_in_band = 0;             // 当前是否在达标带内
+static uint8_t  g_temp_reached = 0;             // 本次温控是否已达标
+static uint32_t g_temp_below_tick = 0;          // 连续低于门限的起点
+static uint8_t  g_temp_below_active = 0;        // 当前是否处于“低于门限”
+static volatile uint8_t g_temp_drop_alarm = 0;  // 达标后持续偏低，报警中
+
 /* PID 参数 */
 static float Kp = 4.0f;
 static float Ki = 0.08f;
@@ -159,7 +177,18 @@ static void heart_off(void)
 
 void PID_SetTemperature(float setpoint)
 {
+    uint8_t changed = (fabsf(setpoint - g_setpoint) > 0.05f);
+
     g_setpoint = setpoint;
+
+    /* 温控运行中改设定值，视为新的目标：重新判断达标/偏低。
+     * 已锁存的偏低报警不在此清除，需重新开启温控才解除。 */
+    if (changed && g_temp_ctrl_enabled) {
+        g_temp_in_band = 0;
+        g_temp_reached = 0;
+        g_temp_below_active = 0;
+        g_temp_below_tick = 0;
+    }
 }
 
 float PID_GetSetpoint(void)
@@ -231,11 +260,19 @@ static void temp_filter_update(uint8_t raw_valid)
  */
 void temp_ctrl_start(void)
 {
-    if (!g_temp_ctrl_enabled) {
-        /* 采样/滤波独立运行；开启温控时只重置 PID 调度，不重置传感器窗口 */
-        g_temp_pid_started = 0;
-        g_temp_ctrl_enabled = 1;
-    }
+    /*
+     * 每次“开启温控”（0x0021 写 1 或 0x0011 初始化）都视为一次新的
+     * 温度监控周期：重新判断达标，并解除已锁存的“达标后持续偏低”报警。
+     * 采样/滤波独立运行，不重置传感器窗口。
+     */
+    g_temp_pid_started = 0;
+    g_temp_in_band = 0;
+    g_temp_reached = 0;
+    g_temp_below_active = 0;
+    g_temp_below_tick = 0;
+    g_temp_drop_alarm = 0;
+    g_temp_ctrl_enabled = 1;
+
     printf("[TEMP] Temperature control started, setpoint=%.0fC\r\n", g_setpoint);
 }
 
@@ -248,6 +285,14 @@ void temp_ctrl_stop(void)
     g_temp_pid_started = 0;
     heart_off();
     heating_flag = 0;
+
+    /* 温控关闭后不再监测达标/偏低；已锁存的偏低报警保留，
+     * 直到下一次 temp_ctrl_start()（重新开启温控）才解除。 */
+    g_temp_in_band = 0;
+    g_temp_reached = 0;
+    g_temp_below_active = 0;
+    g_temp_below_tick = 0;
+
     printf("[TEMP] Temperature control stopped\r\n");
 }
 
@@ -318,7 +363,64 @@ void temp_ctrl_task(void *argument)
 
             /* 0x0020 只跟滤波后的状态走：确认无效才上报 0xFFFF */
             g_temp_valid = (uint8_t)(g_temp_filter_valid && g_temp_has_valid);
-            modbus_reg_set_temp_fault(!g_temp_filter_valid);
+
+            /*
+             * 达标判定 + 达标后持续偏低监测（仅在本轮采样有效时评估）：
+             *   达标 = 温度 >= 设定值 - 2.0°C，并连续稳定 30s；
+             *   报警 = 达标后连续 5 分钟 < 设定值 - 5.0°C，报警后锁存；
+             *   解除 = 只有重新开启温控（temp_ctrl_start）才清除。
+             * 报警只置 0x0002 bit0，不关闭加热，PID 继续按低温加大输出。
+             */
+            if (g_temp_ctrl_enabled && raw_valid &&
+                g_temp_filter_valid && g_temp_has_valid) {
+                uint32_t now = osKernelGetTickCount();
+                float current = t1;
+
+                if (current >= g_setpoint - TEMP_REACH_TOLERANCE_C) {
+                    if (!g_temp_in_band) {
+                        g_temp_in_band = 1U;
+                        g_temp_in_band_tick = now;
+                    }
+                    if (!g_temp_reached &&
+                        (now - g_temp_in_band_tick) >= TEMP_REACH_STABLE_MS) {
+                        g_temp_reached = 1U;
+                        printf("[TEMP] Target reached: set=%.1fC current=%.1fC\r\n",
+                               g_setpoint, current);
+                    }
+                } else {
+                    g_temp_in_band = 0U;
+                }
+
+                if (g_temp_reached) {
+                    if (current < g_setpoint - TEMP_DROP_DELTA_C) {
+                        if (!g_temp_below_active) {
+                            g_temp_below_active = 1U;
+                            g_temp_below_tick = now;
+                        }
+                        if (g_temp_drop_alarm == 0U &&
+                            g_temp_below_tick != 0U &&
+                            now >= g_temp_below_tick &&
+                            (now - g_temp_below_tick) >= TEMP_DROP_TIMEOUT_MS) {
+                            g_temp_drop_alarm = 1U;
+                            printf("[TEMP] Post-reach under-temp: set=%.1fC current=%.1fC below=%lums\r\n",
+                                   g_setpoint, current,
+                                   (unsigned long)(now - g_temp_below_tick));
+                        }
+                    } else {
+                        /* 回到门限以上：连续计时结束。
+                         * 报警锁存，不随温度恢复自动解除，需重新开启温控。 */
+                        g_temp_below_active = 0U;
+                        g_temp_below_tick = 0U;
+                    }
+                }
+            } else {
+                /* 采样无效/温控关闭：无法确认“连续”，重置连续计时（报警保持到恢复） */
+                g_temp_below_active = 0U;
+                g_temp_below_tick = 0U;
+            }
+
+            /* bit0 聚合：传感器确认无效 或 达标后持续偏低报警 */
+            modbus_reg_set_temp_fault((!g_temp_filter_valid) || g_temp_drop_alarm);
         }
 
         /* 无论温控是否开启，都定期输出实时采样值 */

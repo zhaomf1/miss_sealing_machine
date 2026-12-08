@@ -308,6 +308,26 @@ static int delay_interruptible(uint32_t delay_ms)
     return 0;
 }
 
+/* ------------------------------------------------------------------ *
+ *  电缸置故障位前的统一恢复
+ *
+ *  规则：即将把 bit1/bit2 置 1 时，先清控制器错误(0x0503=1)，
+ *  等待 CYL_ERR_RESET_SETTLE_MS(500ms)，再重试失败的那一步；
+ *  重试成功则继续运行、不置位；仍失败才置位并中止。
+ *
+ *  返回 0 = 等待完成，可以重试；
+ *       ACTION_WAIT_CANCELLED = 等待期间收到停止请求，不要再重试。
+ * ------------------------------------------------------------------ */
+static int cyl_pre_fault_recover(CylinderId_t id, const char *tag)
+{
+    int ret = cylinder_clear_error(id);
+
+    printf("[CYL] id=%d pre-fault clear 0x0503 ret=%d (%s)\r\n",
+           (int)id, ret, tag);
+
+    return delay_interruptible(CYL_ERR_RESET_SETTLE_MS);
+}
+
 static void workflow_log_elapsed(const char *name, uint32_t elapsed_ms, const char *result)
 {
     printf("[WORKFLOW] %s elapsed: %lums (%lu.%03lus), result=%s\r\n",
@@ -497,7 +517,9 @@ static void cmd_fujun_home(uint16_t value)
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
 
-    if (ret == 0) {
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0060] Cancelled by stop\r\n");
+    } else if (ret == 0) {
         result = ACT_RESULT_SUCCESS;
         g_fault_status &= ~FAULT_BIT_LEAD_SCREW;
         printf("[CMD_0x0060] Fujun motor home OK\r\n");
@@ -533,6 +555,10 @@ static void cmd_suction_action(uint16_t value)
         printf("[CMD_0x0061] Step1 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0061] Step1 cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_LEAD_SCREW;
         printf("[CMD_0x0061] Step1 Fujun move FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
@@ -545,6 +571,15 @@ static void cmd_suction_action(uint16_t value)
      * 吸嘴以恒定力接触膜面，压深不随膜堆高度漂移。 */
     ret = cylinder_set_push_length(CYLINDER_ID_SUCK,
                                    SUCTION_CYL_PUSH_LENGTH_001MM);
+    if (ret != 0) {
+        /* 即将置 bit1：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x61 Step2 push") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = cylinder_set_push_length(CYLINDER_ID_SUCK,
+                                       SUCTION_CYL_PUSH_LENGTH_001MM);
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCK_CYL;
         printf("[CMD_0x0061] Step2 set push segment FAIL ret=%d\r\n", ret);
@@ -566,9 +601,25 @@ static void cmd_suction_action(uint16_t value)
         printf("[CMD_0x0061] Step2 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0061] Step2 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        /* 即将置 bit1：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x61 Step2 drop") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = suck_cyl_move_down_wait_stop(SUCTION_CYL_SUCK_POS);
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0061] Step2 cancelled during recovery\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCK_CYL;
-        printf("[CMD_0x0061] Step2 Suck cyl drop FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
+        printf("[CMD_0x0061] Step2 Suck cyl drop FAIL after recovery (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SUCK_CYL;
@@ -609,6 +660,10 @@ static void cmd_suction_action(uint16_t value)
             printf("[CMD_0x0061] Step3 attempt %d/%d FAIL (ret=%d)\r\n",
                    attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
         }
+        if (ret == ACTION_WAIT_CANCELLED) {
+            printf("[CMD_0x0061] Step3 cancelled by stop\r\n");
+            goto done;
+        }
         if (ret != 0) {
             g_fault_status |= FAULT_BIT_SUCTION_CUP;
             printf("[CMD_0x0061] Step3 Suction cup hold FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
@@ -632,9 +687,25 @@ static void cmd_suction_action(uint16_t value)
 
     /* Step 4: 吸膜电缸移动到0 */
     ret = suck_cyl_return_to_zero();
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0061] Step4 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        /* 即将置 bit1：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x61 Step4 zero") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = suck_cyl_return_to_zero();
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0061] Step4 cancelled during recovery\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCK_CYL;
-        printf("[CMD_0x0061] Step4 Suck cyl move to 0 FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
+        printf("[CMD_0x0061] Step4 Suck cyl move to 0 FAIL after recovery (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SUCK_CYL;
@@ -647,6 +718,10 @@ static void cmd_suction_action(uint16_t value)
 
     /* 膜在抬升过程中可能掉落，归零后必须再次确认仍被吸住。 */
     ret = suction_cup_verify_holding("after suck cylinder return");
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0061] Step4 hold verify cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCTION_CUP;
         printf("[CMD_0x0061] Step4 suction cup lost membrane after return\r\n");
@@ -659,16 +734,30 @@ static void cmd_suction_action(uint16_t value)
     result = ACT_RESULT_SUCCESS;
 
 done:
-    if (result != ACT_RESULT_SUCCESS && suck_cyl_commanded) {
+    /* 停止请求由 stop 流程统一恢复，这里不再重复清理；避免取消被当成故障 */
+    if (result != ACT_RESULT_SUCCESS && suck_cyl_commanded && !g_stop_requested) {
         printf("[CMD_0x0061] Cleanup: release suction cup and return suction cylinder to 0\r\n");
-        if (suction_cup_release() != 0 ||
-            suction_cup_wait_release(TIMEOUT_SUCTION_CUP) != 0) {
-            g_fault_status |= FAULT_BIT_SUCTION_CUP;
-            printf("[CMD_0x0061] Cleanup: suction cup release FAIL\r\n");
+        {
+            int rel = suction_cup_release();
+            if (rel == 0) {
+                rel = suction_cup_wait_release(TIMEOUT_SUCTION_CUP);
+            }
+            if (rel != 0 && rel != ACTION_WAIT_CANCELLED) {
+                g_fault_status |= FAULT_BIT_SUCTION_CUP;
+                printf("[CMD_0x0061] Cleanup: suction cup release FAIL (ret=%d)\r\n", rel);
+            }
         }
-        if (suck_cyl_return_to_zero() != 0) {
-            g_fault_status |= FAULT_BIT_SUCK_CYL;
-            printf("[CMD_0x0061] Cleanup: suction cylinder return to 0 FAIL\r\n");
+        {
+            int ret = suck_cyl_return_to_zero();
+            if (ret != 0 && ret != ACTION_WAIT_CANCELLED) {
+                /* 即将置 bit1：先清错+500ms，再重试一次；等待期间被停止则放弃 */
+                int rec = cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x61 cleanup zero");
+                ret = (rec == 0) ? suck_cyl_return_to_zero() : rec;
+            }
+            if (ret != 0 && ret != ACTION_WAIT_CANCELLED) {
+                g_fault_status |= FAULT_BIT_SUCK_CYL;
+                printf("[CMD_0x0061] Cleanup: suction cylinder return to 0 FAIL (ret=%d)\r\n", ret);
+            }
         }
     }
     action_set_result(0x61, result);
@@ -698,6 +787,10 @@ static void cmd_lay_film_action(uint16_t value)
         printf("[CMD_0x0062] Step1 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step1 cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_LEAD_SCREW;
         printf("[CMD_0x0062] Step1 Fujun move FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
@@ -707,6 +800,10 @@ static void cmd_lay_film_action(uint16_t value)
 
     /* 富俊横移中若膜掉落，禁止继续下压和释放。 */
     ret = suction_cup_verify_holding("after Fujun move to pave");
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step1 hold verify cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCTION_CUP;
         printf("[CMD_0x0062] Step1 suction cup lost membrane during transfer\r\n");
@@ -718,6 +815,14 @@ static void cmd_lay_film_action(uint16_t value)
      * 显式禁用推压段：铺膜目标2500恰为吸膜推压段(2500)的起点，
      * 若不禁用则全程落入10%慢速区。铺膜是定行程自由下落，无需限力。 */
     ret = cylinder_set_push_length(CYLINDER_ID_SUCK, 0);
+    if (ret != 0) {
+        /* 即将置 bit1：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x62 Step2 push") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = cylinder_set_push_length(CYLINDER_ID_SUCK, 0);
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCK_CYL;
         printf("[CMD_0x0062] Step2 disable push segment FAIL ret=%d\r\n", ret);
@@ -732,15 +837,35 @@ static void cmd_lay_film_action(uint16_t value)
         printf("[CMD_0x0062] Step2 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step2 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        /* 即将置 bit1：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x62 Step2 drop") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = cylinder_move_to_wait(CYLINDER_ID_SUCK, SUCTION_CYL_PAVE_POS, TIMEOUT_CYL_MOVE);
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step2 cancelled during recovery\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCK_CYL;
-        printf("[CMD_0x0062] Step2 Suck cyl drop FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
+        printf("[CMD_0x0062] Step2 Suck cyl drop FAIL after recovery (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SUCK_CYL;
 
     /* 释放前最后确认，防止铺膜下压期间膜已掉落仍继续封膜。 */
     ret = suction_cup_verify_holding("before pave release");
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step2 hold verify cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCTION_CUP;
         printf("[CMD_0x0062] Step2 suction cup lost membrane before release\r\n");
@@ -769,6 +894,10 @@ static void cmd_lay_film_action(uint16_t value)
         printf("[CMD_0x0062] Step3 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step3 cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCTION_CUP;
         printf("[CMD_0x0062] Step3 Suction cup release FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
@@ -789,9 +918,25 @@ static void cmd_lay_film_action(uint16_t value)
         printf("[CMD_0x0062] Step4 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step4 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        /* 即将置 bit1：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x62 Step4 zero") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = cylinder_move_to_wait(CYLINDER_ID_SUCK, 0, TIMEOUT_CYL_MOVE);
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0062] Step4 cancelled during recovery\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCK_CYL;
-        printf("[CMD_0x0062] Step4 Suck cyl move to 0 FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
+        printf("[CMD_0x0062] Step4 Suck cyl move to 0 FAIL after recovery (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SUCK_CYL;
@@ -826,6 +971,10 @@ static void cmd_seal_action(uint16_t value)
         printf("[CMD_0x0063] Step1 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step1 cancelled by stop\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_LEAD_SCREW;
         printf("[CMD_0x0063] Step1 Fujun move FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
@@ -842,18 +991,48 @@ static void cmd_seal_action(uint16_t value)
         printf("[CMD_0x0063] Step2 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step2 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        /* 即将置 bit2：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SEAL, "0x63 Step2 drop") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = cylinder_move_to_wait(CYLINDER_ID_SEAL, SEAL_CYL_DROP_DISTANCE, TIMEOUT_CYL_MOVE);
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step2 cancelled during recovery\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SEAL_CYL;
-        printf("[CMD_0x0063] Step2 Seal cyl drop FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
+        printf("[CMD_0x0063] Step2 Seal cyl drop FAIL after recovery (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SEAL_CYL;
 
     /* Step 3: 释放吸盘，等待完全释放 */
     ret = suction_cup_release();
-    if (ret != 0 || suction_cup_wait_release(TIMEOUT_SUCTION_CUP) != 0) {
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step3 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCTION_CUP;
-        printf("[CMD_0x0063] Step3 Suction cup release FAIL\r\n");
+        printf("[CMD_0x0063] Step3 Suction cup release cmd FAIL (ret=%d)\r\n", ret);
+        goto done;
+    }
+    ret = suction_cup_wait_release(TIMEOUT_SUCTION_CUP);
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step3 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        g_fault_status |= FAULT_BIT_SUCTION_CUP;
+        printf("[CMD_0x0063] Step3 Suction cup release wait FAIL (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SUCTION_CUP;
@@ -877,9 +1056,25 @@ static void cmd_seal_action(uint16_t value)
         printf("[CMD_0x0063] Step5 attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step5 cancelled by stop\r\n");
+        goto done;
+    }
+    if (ret != 0) {
+        /* 即将置 bit2：先清错+500ms，再重试一次 */
+        if (cyl_pre_fault_recover(CYLINDER_ID_SEAL, "0x63 Step5 zero") ==
+            ACTION_WAIT_CANCELLED) {
+            goto done;
+        }
+        ret = cylinder_move_to_wait(CYLINDER_ID_SEAL, 0, TIMEOUT_CYL_MOVE);
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0063] Step5 cancelled during recovery\r\n");
+        goto done;
+    }
     if (ret != 0) {
         g_fault_status |= FAULT_BIT_SEAL_CYL;
-        printf("[CMD_0x0063] Step5 Seal cyl move to 0 FAIL after %d retries\r\n", COMPOUND_ACTION_MAX_RETRIES);
+        printf("[CMD_0x0063] Step5 Seal cyl move to 0 FAIL after recovery (ret=%d)\r\n", ret);
         goto done;
     }
     g_fault_status &= ~FAULT_BIT_SEAL_CYL;
@@ -913,7 +1108,9 @@ static void cmd_well_plate_action(uint16_t value)
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
 
-    if (ret == 0) {
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0064] Cancelled by stop\r\n");
+    } else if (ret == 0) {
         result = ACT_RESULT_SUCCESS;
         g_fault_status &= ~FAULT_BIT_LEAD_SCREW;
         printf("[CMD_0x0064] Well plate OK\r\n");
@@ -965,24 +1162,43 @@ static void cmd_stop_workflow(void)
     /* Step 2: 封膜电缸移动到零点 */
     printf("[STOP] Step2: Seal cylinder move to 0\r\n");
     ret = cylinder_move_to_wait(CYLINDER_ID_SEAL, 0, TIMEOUT_CYL_MOVE);
-    if (ret != 0) {
-        printf("[STOP] Step2: Seal cylinder move to 0 FAIL (ret=%d)\r\n", ret);
-        g_fault_status |= FAULT_BIT_SEAL_CYL;
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[STOP] Step2: cancelled by stop request\r\n");
         result = ACT_RESULT_FAILURE;
     } else {
-        if (!keep_fault) g_fault_status &= (uint16_t)~FAULT_BIT_SEAL_CYL;
-        seal_cyl_homed = 1;
-        printf("[STOP] Step2: Seal cylinder move to 0 OK%s\r\n",
-               keep_fault ? " (fault kept)" : "");
+        if (ret != 0) {
+            /* 即将置 bit2：先清错+500ms，再重试一次；等待期间被停止则放弃 */
+            int rec = cyl_pre_fault_recover(CYLINDER_ID_SEAL, "stop Step2 zero");
+            ret = (rec == 0) ? cylinder_move_to_wait(CYLINDER_ID_SEAL, 0, TIMEOUT_CYL_MOVE) : rec;
+        }
+        if (ret == ACTION_WAIT_CANCELLED) {
+            printf("[STOP] Step2: cancelled during recovery\r\n");
+            result = ACT_RESULT_FAILURE;
+        } else if (ret != 0) {
+            printf("[STOP] Step2: Seal cylinder move to 0 FAIL after recovery (ret=%d)\r\n", ret);
+            g_fault_status |= FAULT_BIT_SEAL_CYL;
+            result = ACT_RESULT_FAILURE;
+        } else {
+            if (!keep_fault) g_fault_status &= (uint16_t)~FAULT_BIT_SEAL_CYL;
+            seal_cyl_homed = 1;
+            printf("[STOP] Step2: Seal cylinder move to 0 OK%s\r\n",
+                   keep_fault ? " (fault kept)" : "");
+        }
     }
 
     /* Step 3: 电动吸盘关闭 (释放) */
     printf("[STOP] Step3: Release suction cup\r\n");
-    if (suction_cup_release() != 0 ||
-        suction_cup_wait_release(TIMEOUT_SUCTION_CUP) != 0) {
+    ret = suction_cup_release();
+    if (ret == 0) {
+        ret = suction_cup_wait_release(TIMEOUT_SUCTION_CUP);
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[STOP] Step3: cancelled by stop request\r\n");
+        result = ACT_RESULT_FAILURE;
+    } else if (ret != 0) {
         g_fault_status |= FAULT_BIT_SUCTION_CUP;
         result = ACT_RESULT_FAILURE;
-        printf("[STOP] Step3: Suction cup release FAIL\r\n");
+        printf("[STOP] Step3: Suction cup release FAIL (ret=%d)\r\n", ret);
     } else {
         if (!keep_fault) g_fault_status &= (uint16_t)~FAULT_BIT_SUCTION_CUP;
         printf("[STOP] Step3: Suction cup released%s\r\n",
@@ -993,22 +1209,38 @@ static void cmd_stop_workflow(void)
      * 推压段保持 init 设置(2500)不在此处禁用，回零沿正常方向离开推压段。 */
     printf("[STOP] Step4: Suction cylinder move to 0\r\n");
     ret = cylinder_move_to_wait(CYLINDER_ID_SUCK, 0, TIMEOUT_CYL_MOVE);
-    if (ret != 0) {
-        printf("[STOP] Step4: Suction cylinder move to 0 FAIL (ret=%d)\r\n", ret);
-        g_fault_status |= FAULT_BIT_SUCK_CYL;
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[STOP] Step4: cancelled by stop request\r\n");
         result = ACT_RESULT_FAILURE;
     } else {
-        if (!keep_fault) g_fault_status &= (uint16_t)~FAULT_BIT_SUCK_CYL;
-        suck_cyl_homed = 1;
-        printf("[STOP] Step4: Suction cylinder move to 0 OK%s\r\n",
-               keep_fault ? " (fault kept)" : "");
+        if (ret != 0) {
+            /* 即将置 bit1：先清错+500ms，再重试一次；等待期间被停止则放弃 */
+            int rec = cyl_pre_fault_recover(CYLINDER_ID_SUCK, "stop Step4 zero");
+            ret = (rec == 0) ? cylinder_move_to_wait(CYLINDER_ID_SUCK, 0, TIMEOUT_CYL_MOVE) : rec;
+        }
+        if (ret == ACTION_WAIT_CANCELLED) {
+            printf("[STOP] Step4: cancelled during recovery\r\n");
+            result = ACT_RESULT_FAILURE;
+        } else if (ret != 0) {
+            printf("[STOP] Step4: Suction cylinder move to 0 FAIL after recovery (ret=%d)\r\n", ret);
+            g_fault_status |= FAULT_BIT_SUCK_CYL;
+            result = ACT_RESULT_FAILURE;
+        } else {
+            if (!keep_fault) g_fault_status &= (uint16_t)~FAULT_BIT_SUCK_CYL;
+            suck_cyl_homed = 1;
+            printf("[STOP] Step4: Suction cylinder move to 0 OK%s\r\n",
+                   keep_fault ? " (fault kept)" : "");
+        }
     }
 
     /* Step 5: 富俊电机归零 */
     if (seal_cyl_homed && suck_cyl_homed) {
         printf("[STOP] Step5: Fujun motor home\r\n");
         ret = fujun_motor_wait_position((int32_t)g_eeprom_zero);
-        if (ret == 0) {
+        if (ret == ACTION_WAIT_CANCELLED) {
+            printf("[STOP] Step5: cancelled by stop request\r\n");
+            result = ACT_RESULT_FAILURE;
+        } else if (ret == 0) {
             if (!keep_fault) g_fault_status &= ~FAULT_BIT_LEAD_SCREW;
             printf("[STOP] Step5: Fujun motor home OK%s\r\n",
                    keep_fault ? " (fault kept)" : "");
@@ -1067,10 +1299,26 @@ static void cmd_init_workflow(void)
     /* ---- Step 3: 吸膜电缸 + 封膜电缸归零 ---- */
     printf("[INIT] Step3: Initializing cylinders...\r\n");
     if (dev_cylinder_init() != 0) {
-        printf("[INIT] Step3: Cylinders init FAIL\r\n");
-        g_fault_status |= (FAULT_BIT_SUCK_CYL | FAULT_BIT_SEAL_CYL);
-        result = ACT_RESULT_FAILURE;
-        goto done;
+        /* 即将置 bit1|bit2：初始化没有单独返回是哪根缸失败，两根都清错，
+         * 等待 500ms 后重新执行一次初始化。 */
+        int rec;
+
+        (void)cylinder_clear_error(CYLINDER_ID_SUCK);
+        (void)cylinder_clear_error(CYLINDER_ID_SEAL);
+        printf("[CYL] init Step3: clear 0x0503 on both cylinders\r\n");
+
+        rec = delay_interruptible(CYL_ERR_RESET_SETTLE_MS);
+        if (rec == 0 && dev_cylinder_init() == 0) {
+            printf("[INIT] Step3: Cylinders init OK after recovery\r\n");
+        } else if (rec == ACTION_WAIT_CANCELLED || g_stop_requested) {
+            result = ACT_RESULT_FAILURE;
+            goto done;
+        } else {
+            printf("[INIT] Step3: Cylinders init FAIL\r\n");
+            g_fault_status |= (FAULT_BIT_SUCK_CYL | FAULT_BIT_SEAL_CYL);
+            result = ACT_RESULT_FAILURE;
+            goto done;
+        }
     }
     g_fault_status &= (uint16_t)~(FAULT_BIT_SUCK_CYL | FAULT_BIT_SEAL_CYL);
     printf("[INIT] Step3: Cylinders init OK\r\n");
@@ -1078,9 +1326,17 @@ static void cmd_init_workflow(void)
     /* ---- Step 4: 富俊电机归零后移动到取放孔板位置 ---- */
     printf("[INIT] Step4: Initializing Fujun motor...\r\n");
     if (dev_fujun_motor_init() == 0) {
+        int fret;
+
         printf("[INIT] Step4: Moving Fujun motor to well plate position=%lu...\r\n",
                (unsigned long)g_eeprom_get_place);
-        if (fujun_motor_wait_position((int32_t)g_eeprom_get_place) == 0) {
+        fret = fujun_motor_wait_position((int32_t)g_eeprom_get_place);
+        if (fret == ACTION_WAIT_CANCELLED) {
+            printf("[INIT] Step4: cancelled by stop\r\n");
+            result = ACT_RESULT_FAILURE;
+            goto done;
+        }
+        if (fret == 0) {
             g_fault_status &= (uint16_t)~FAULT_BIT_LEAD_SCREW;
             printf("[INIT] Step4: Fujun motor init OK\r\n");
         } else {
@@ -1135,7 +1391,9 @@ static void cmd_fujun_move_to(int32_t target)
         printf("[CMD_0x0030] Attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
-    if (ret == 0) {
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0030] Cancelled by stop\r\n");
+    } else if (ret == 0) {
         r = ACT_RESULT_SUCCESS;
         g_fault_status &= ~FAULT_BIT_LEAD_SCREW;
         printf("[CMD_0x0030] Fujun move to %ld OK\r\n", (long)target);
@@ -1161,11 +1419,21 @@ static void cmd_suck_cyl_move(uint16_t position)
         printf("[CMD_0x0040] Attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
-    if (ret == 0) {
-        r = ACT_RESULT_SUCCESS;
-        g_fault_status &= ~FAULT_BIT_SUCK_CYL;
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0040] Cancelled by stop\r\n");
     } else {
-        g_fault_status |= FAULT_BIT_SUCK_CYL;
+        if (ret != 0) {
+            /* 即将置 bit1：先清错+500ms，再重试一次；等待期间被停止则放弃 */
+            int rec = cyl_pre_fault_recover(CYLINDER_ID_SUCK, "0x40 debug move");
+            ret = (rec == 0) ?
+                  cylinder_move_to_wait(CYLINDER_ID_SUCK, position, TIMEOUT_CYL_MOVE) : rec;
+        }
+        if (ret == 0) {
+            r = ACT_RESULT_SUCCESS;
+            g_fault_status &= ~FAULT_BIT_SUCK_CYL;
+        } else if (ret != ACTION_WAIT_CANCELLED) {
+            g_fault_status |= FAULT_BIT_SUCK_CYL;
+        }
     }
     action_set_result(0x40, r);
     printf("[CMD_0x0040] Suck cyl move to %u: %s\r\n",
@@ -1186,11 +1454,21 @@ static void cmd_seal_cyl_move(uint16_t position)
         printf("[CMD_0x0041] Attempt %d/%d FAIL (ret=%d)\r\n",
                attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
     }
-    if (ret == 0) {
-        r = ACT_RESULT_SUCCESS;
-        g_fault_status &= ~FAULT_BIT_SEAL_CYL;
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0041] Cancelled by stop\r\n");
     } else {
-        g_fault_status |= FAULT_BIT_SEAL_CYL;
+        if (ret != 0) {
+            /* 即将置 bit2：先清错+500ms，再重试一次；等待期间被停止则放弃 */
+            int rec = cyl_pre_fault_recover(CYLINDER_ID_SEAL, "0x41 debug move");
+            ret = (rec == 0) ?
+                  cylinder_move_to_wait(CYLINDER_ID_SEAL, position, TIMEOUT_CYL_MOVE) : rec;
+        }
+        if (ret == 0) {
+            r = ACT_RESULT_SUCCESS;
+            g_fault_status &= ~FAULT_BIT_SEAL_CYL;
+        } else if (ret != ACTION_WAIT_CANCELLED) {
+            g_fault_status |= FAULT_BIT_SEAL_CYL;
+        }
     }
     action_set_result(0x41, r);
     printf("[CMD_0x0041] Seal cyl move to %u: %s\r\n",
@@ -1233,6 +1511,11 @@ static void cmd_suction_cup_ctrl(uint16_t op)
             printf("[CMD_0x0050] Release attempt %d/%d FAIL (ret=%d)\r\n",
                    attempt + 1, COMPOUND_ACTION_MAX_RETRIES, ret);
         }
+    }
+    if (ret == ACTION_WAIT_CANCELLED) {
+        printf("[CMD_0x0050] Cancelled by stop\r\n");
+        action_set_result(0x50, ACT_RESULT_FAILURE);
+        return;
     }
     r = (ret == 0) ? ACT_RESULT_SUCCESS : ACT_RESULT_FAILURE;
     if (r == ACT_RESULT_SUCCESS) g_fault_status &= ~FAULT_BIT_SUCTION_CUP;
@@ -1768,7 +2051,9 @@ int modbus_reg_write_execute(uint16_t addr, uint16_t value)
         /* ---- 吸膜电缸 (异步入队) ---- */
         case 0x0040: {
             if (value > 5000) {
-                action_set_result(0x40, ACT_RESULT_FAILURE); fault_update(0x40, ACT_RESULT_FAILURE);
+                /* 上位机参数越界：只记录动作失败，不置电缸故障位 */
+                action_set_result(0x40, ACT_RESULT_FAILURE);
+                printf("[CMD_0x0040] Value %u out of range (0~5000)\r\n", value);
                 return WRITE_ERR_ILLEGAL;
             }
             int ret = action_enqueue(0x40, value, 0);
@@ -1779,7 +2064,9 @@ int modbus_reg_write_execute(uint16_t addr, uint16_t value)
         /* ---- 封膜电缸 (异步入队) ---- */
         case 0x0041: {
             if (value > 5000) {
-                action_set_result(0x41, ACT_RESULT_FAILURE); fault_update(0x41, ACT_RESULT_FAILURE);
+                /* 上位机参数越界：只记录动作失败，不置电缸故障位 */
+                action_set_result(0x41, ACT_RESULT_FAILURE);
+                printf("[CMD_0x0041] Value %u out of range (0~5000)\r\n", value);
                 return WRITE_ERR_ILLEGAL;
             }
             int ret = action_enqueue(0x41, value, 0);
